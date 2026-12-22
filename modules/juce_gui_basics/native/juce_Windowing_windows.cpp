@@ -4848,6 +4848,12 @@ private:
         if (shouldIgnoreModalDismiss)
             return;
 
+        // A window that ignores mouse clicks, such as the embedded window of an OpenGL context,
+        // moves along with other content rather than in response to the user.
+        // If the user moves its parent window, the parent's own peer dismisses the modals.
+        if ((getStyleFlags() & windowIgnoresMouseClicks) != 0)
+            return;
+
         if (isAncestor (originator, hwnd))
             sendInputAttemptWhenModalMessage();
     }
