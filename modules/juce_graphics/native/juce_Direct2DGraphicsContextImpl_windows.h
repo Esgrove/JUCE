@@ -65,6 +65,7 @@ public:
 
     void suspendLayers();
     void resumeLayers();
+    void fillGeometryReplacingContents (ComSmartPtr<ID2D1Geometry> geometry, ComSmartPtr<ID2D1Brush> brush);
 
     void setDeviceContextTransform (AffineTransform transform);
     void resetDeviceContextTransform();

@@ -135,94 +135,74 @@ public:
             layer.push (context);
     }
 
-    void fillGeometryWithNoLayersActive (ComSmartPtr<ID2D1DeviceContext1> ctx,
-                                         ComSmartPtr<ID2D1Geometry> geo,
-                                         ComSmartPtr<ID2D1Brush> brush)
+    /*  Replaces the contents of a geometry in the target of the innermost transparency layer, or of the context.
+
+        Geometry clip layers have to be lifted for that, because D2D blends the contents of a layer over what's
+        below it, so that a fill inside the layer can't make anything more transparent. This includes the layers of
+        outer saved states, which may hold the clip of the current one. The fill is clipped to their masks instead.
+
+        The states are ordered from the outermost to the innermost.
+    */
+    static void fillGeometryWithNoLayersActive (const std::vector<const PushedLayers*>& states,
+                                                ComSmartPtr<ID2D1DeviceContext1> ctx,
+                                                ComSmartPtr<ID2D1Geometry> geo,
+                                                ComSmartPtr<ID2D1Brush> brush)
     {
+        std::vector<const Layer*> lifted;
+
+        for (const auto* state : states)
+        {
+            for (const auto& layer : state->pushedLayers)
+            {
+                lifted.push_back (&layer);
+
+                if (! layer.isClip())
+                    lifted.clear();
+            }
+        }
+
+        // Axis-aligned clips don't have a target of their own, so they can stay unless there's a layer inside them
+        lifted.erase (lifted.begin(), std::find_if (lifted.begin(), lifted.end(), [] (const auto* layer)
+        {
+            return std::holds_alternative<OwningLayer> (layer->var);
+        }));
+
         ComSmartPtr<ID2D1Factory> factory;
         ctx->GetFactory (factory.resetAndGetPointerAddress());
 
-        const auto hasGeoLayer = std::any_of (pushedLayers.begin(),
-                                              pushedLayers.end(),
-                                              [] (const auto& x) { return std::holds_alternative<OwningLayer> (x.var); });
+        auto clippedGeo = geo;
 
-        const auto intersection = [&]() -> ComSmartPtr<ID2D1Geometry>
+        for (const auto* layer : lifted)
         {
-            if (! hasGeoLayer)
-                return {};
+            ComSmartPtr<ID2D1Geometry> mask;
+            auto maskTransform = D2D1::Matrix3x2F::Identity();
 
-            const auto contextSize = ctx->GetPixelSize();
-
-            ComSmartPtr<ID2D1RectangleGeometry> rect;
-            factory->CreateRectangleGeometry (D2D1::RectF (0.0f,
-                                                           0.0f,
-                                                           (float) contextSize.width,
-                                                           (float) contextSize.height),
-                                              rect.resetAndGetPointerAddress());
-
-            ComSmartPtr<ID2D1Geometry> clip = rect;
-
-            for (const auto& layer : pushedLayers)
+            if (auto* l = std::get_if<OwningLayer> (&layer->var))
             {
-                ScopedGeometryWithSink scope { factory, D2D1_FILL_MODE_WINDING };
-
-                if (auto* l = std::get_if<OwningLayer> (&layer.var))
-                {
-                    clip->CombineWithGeometry (l->geometry,
-                                               D2D1_COMBINE_MODE_INTERSECT,
-                                               l->params.maskTransform,
-                                               scope.sink);
-                }
-                else if (auto* r = std::get_if<Rectangle<float>> (&layer.var))
-                {
-                    ComSmartPtr<ID2D1RectangleGeometry> temporaryRect;
-                    factory->CreateRectangleGeometry (D2DUtilities::toRECT_F (*r),
-                                                      temporaryRect.resetAndGetPointerAddress());
-                    clip->CombineWithGeometry (temporaryRect,
-                                               D2D1_COMBINE_MODE_INTERSECT,
-                                               D2D1::Matrix3x2F::Identity(),
-                                               scope.sink);
-                }
-
-                clip = scope.geometry;
+                mask = l->geometry;
+                maskTransform = *D2D1::Matrix3x2F::ReinterpretBaseType (&l->params.maskTransform);
+            }
+            else if (auto* r = std::get_if<Rectangle<float>> (&layer->var))
+            {
+                ComSmartPtr<ID2D1RectangleGeometry> rect;
+                factory->CreateRectangleGeometry (D2DUtilities::toRECT_F (*r), rect.resetAndGetPointerAddress());
+                mask = rect;
             }
 
-            return clip;
-        }();
-
-        const auto clipWithGeo = [&]() -> ComSmartPtr<ID2D1Geometry>
-        {
-            if (intersection == nullptr)
-                return geo;
-
             ScopedGeometryWithSink scope { factory, D2D1_FILL_MODE_WINDING };
-            intersection->CombineWithGeometry (geo,
-                                               D2D1_COMBINE_MODE_INTERSECT,
-                                               D2D1::Matrix3x2F::Identity(),
-                                               scope.sink);
-            return scope.geometry;
-        }();
-
-        if (intersection != nullptr)
-        {
-            std::for_each (pushedLayers.rbegin(),
-                           pushedLayers.rend(),
-                           [&] (const auto& layer) { layer.pop (ctx); });
+            clippedGeo->CombineWithGeometry (mask, D2D1_COMBINE_MODE_INTERSECT, maskTransform, scope.sink);
+            clippedGeo = scope.geometry;
         }
+
+        std::for_each (lifted.rbegin(), lifted.rend(), [&] (const auto* layer) { layer->pop (ctx); });
 
         {
             const ScopedBlendCopy scope { ctx };
-            ctx->FillGeometry (clipWithGeo, brush);
+            ctx->FillGeometry (clippedGeo, brush);
         }
 
-        if (intersection != nullptr)
-        {
-            pushedLayers.clear();
-
-            auto newLayer = D2D1::LayerParameters1();
-            newLayer.geometricMask = intersection;
-            push (ctx, newLayer);
-        }
+        for (const auto* layer : lifted)
+            layer->push (ctx);
     }
 
 private:
@@ -238,6 +218,13 @@ private:
     struct Layer
     {
         explicit Layer (std::variant<OwningLayer, Rectangle<float>> v) : var (std::move (v)) {}
+
+        // Transparency layers and layers with an opacity mask change the opacity of their contents as a whole
+        bool isClip() const
+        {
+            auto* layer = std::get_if<OwningLayer> (&var);
+            return layer == nullptr || (layer->geometry != nullptr && layer->brush == nullptr && layer->params.opacity >= 1.0f);
+        }
 
         void push (ComSmartPtr<ID2D1DeviceContext1> context) const
         {
@@ -756,6 +743,18 @@ void Direct2DGraphicsContext::Pimpl::resumeLayers()
 
     for (const auto& state : savedClientStates)
         state->layers.resume (context);
+}
+
+void Direct2DGraphicsContext::Pimpl::fillGeometryReplacingContents (ComSmartPtr<ID2D1Geometry> geometry,
+                                                                    ComSmartPtr<ID2D1Brush> brush)
+{
+    std::vector<const PushedLayers*> layers;
+    layers.reserve (savedClientStates.size());
+
+    for (const auto& state : savedClientStates)
+        layers.push_back (&state->layers);
+
+    PushedLayers::fillGeometryWithNoLayersActive (layers, getDeviceContext(), geometry, brush);
 }
 
 void Direct2DGraphicsContext::Pimpl::setDeviceContextTransform (AffineTransform transform)

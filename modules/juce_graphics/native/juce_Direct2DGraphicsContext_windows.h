@@ -209,8 +209,8 @@ protected:
     virtual Pimpl* getPimpl() const noexcept = 0;
 
     void resetPendingClipList();
-    // allowSharedLayer: the clip layer may be pushed onto an outer saved state (see the definition)
-    void applyPendingClipList (bool allowSharedLayer = true);
+    // The clip layer may be pushed onto an outer saved state (see the definition)
+    void applyPendingClipList();
     virtual void clearTargetBuffer() = 0;
 
     struct ScopedTransform

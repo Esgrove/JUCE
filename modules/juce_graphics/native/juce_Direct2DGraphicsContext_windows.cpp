@@ -494,7 +494,7 @@ void Direct2DGraphicsContext::resetPendingClipList()
     pendingClipList.reset (frameSize.toFloat());
 }
 
-void Direct2DGraphicsContext::applyPendingClipList (bool allowSharedLayer)
+void Direct2DGraphicsContext::applyPendingClipList()
 {
     if (! pendingClipList.isClipApplied())
         return;
@@ -521,7 +521,7 @@ void Direct2DGraphicsContext::applyPendingClipList (bool allowSharedLayer)
     const auto numStates = pimpl->getNumSavedStates();
     auto ownerIndex = numStates - 1;
 
-    if (allowSharedLayer && numStates >= 2 && savedPendingClips.size() == numStates - 1)
+    if (numStates >= 2 && savedPendingClips.size() == numStates - 1)
     {
         while (ownerIndex > 0
                && pimpl->getSavedState (ownerIndex)->hasNoLayers()
@@ -849,8 +849,7 @@ void Direct2DGraphicsContext::fillRect (const Rectangle<int>& r, bool replaceExi
 
     if (replaceExistingContents)
     {
-        // fillGeometryWithNoLayersActive only lifts the current state's layers, so the clip must be pushed there.
-        applyPendingClipList (false);
+        applyPendingClipList();
 
         const auto asRectF = D2DUtilities::toRECT_F (r.toFloat());
         ComSmartPtr<ID2D1RectangleGeometry> rectGeometry;
@@ -864,7 +863,7 @@ void Direct2DGraphicsContext::fillRect (const Rectangle<int>& r, bool replaceExi
                                                                      geo.resetAndGetPointerAddress());
 
         const auto brush = currentState->fillType.isInvisible() ? currentState->currentBrush : currentState->getBrush();
-        currentState->layers.fillGeometryWithNoLayersActive (getPimpl()->getDeviceContext(), geo, brush);
+        getPimpl()->fillGeometryReplacingContents (geo, brush);
         return;
     }
 
@@ -1689,6 +1688,48 @@ public:
                 g.setColour (Colours::blue);
                 g.fillRect (topRight.withTrimmedBottom (centre.getY()));
             });
+        }
+
+        beginTest ("Replacing the contents of a rectangle ignores the clip layers of outer states");
+        {
+            const auto bottomRight = topLeft.withPosition (topLeft.getBottomRight());
+            RectangleList<int> clip { topLeft };
+            clip.add (bottomRight);
+
+            const auto replace = [&] (Graphics& g, Colour colour)
+            {
+                g.setColour (colour);
+                g.getInternalContext().fillRect (centre, true);
+            };
+
+            for (const auto colour : { Colours::transparentBlack, Colours::red.withAlpha (0.5f) })
+            {
+                compareWithSoftwareRenderer (layerTargetDim, [&] (Graphics& g)
+                {
+                    g.fillAll (Colours::blue);
+                    g.reduceClipRegion (clip);
+                    g.setColour (Colours::green);
+                    g.fillRect (topLeft);
+
+                    {
+                        const Graphics::ScopedSaveState state { g };
+                        replace (g, colour);
+                    }
+
+                    g.setColour (Colours::yellow);
+                    g.fillRect (bottomRight.withTrimmedLeft (bottomRight.getWidth() / 2));
+                });
+
+                compareWithSoftwareRenderer (layerTargetDim, [&] (Graphics& g)
+                {
+                    g.fillAll (Colours::blue);
+                    g.beginTransparencyLayer (0.5f);
+                    g.fillAll (Colours::green);
+                    g.reduceClipRegion (clip);
+                    replace (g, colour);
+                    g.endTransparencyLayer();
+                });
+            }
         }
     }
 
