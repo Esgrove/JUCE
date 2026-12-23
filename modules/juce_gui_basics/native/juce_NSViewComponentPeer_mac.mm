@@ -2185,6 +2185,11 @@ public:
     }
    #endif
 
+    bool isOccluded() const
+    {
+        return ([[view window] occlusionState] & NSWindowOcclusionStateVisible) == 0;
+    }
+
     float getBackingScale() const
     {
         if (auto* viewWindow = [view window])
@@ -2523,6 +2528,11 @@ private:
             const auto liveResize = [view inLiveResize];
 
             if (gpuFrameSinceVBlank && ! liveResize)
+                return;
+
+            // The window server can hold the drawables of a covered window. Painting more frames is a
+            // waste until it gives one back.
+            if (! liveResize && isOccluded() && gpuRenderer->isWaitingForDrawable())
                 return;
 
             gpuFrameSinceVBlank = true;

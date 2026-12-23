@@ -265,6 +265,10 @@
 
 #if JUCE_UNIT_TESTS
  #include "native/accessibility/juce_AccessibilityTextHelpers_test.cpp"
+
+ #if JUCE_MAC && JUCE_METAL_RENDERER
+  #include "native/juce_MetalGraphicsContext_mac_test.mm"
+ #endif
 #endif
 
 //==============================================================================

@@ -5866,6 +5866,7 @@ public:
         *missedPresentRepaint = nullptr; // repaint requests still queued are dropped (message thread)
         // Let frames still being encoded finish (they use this object).
         dispatch_sync (shared->encodeQueue, ^{});
+        presenter->discard();
 
         // Wait for the GPU, then give the tokens back: libdispatch traps when a semaphore is
         // released with a value below its initial one.
@@ -6040,6 +6041,12 @@ public:
         *missedPresentRepaint = std::move (callback);
     }
 
+    /*  Whether the last frame isn't on its way to the screen yet, because there's no drawable for it. */
+    bool isWaitingForDrawable() const
+    {
+        return presenter->isWaiting();
+    }
+
     /*  Set the environment variable JUCE_METAL_RENDERER_STATS to print, once per second and per
         window: frames, CPU time per frame (paint on the message thread + encode), GPU time per frame and the software
         fallbacks by reason.
@@ -6165,6 +6172,8 @@ private:
             for (auto& f : frames)
                 f.recorder.collectReasons = true;
         }
+
+        presenter = createPresenter();
     }
 
     void encodeFrame (Frame& frame, id<MTLTexture> destination, bool renderSync, double paintMs)
@@ -6192,8 +6201,8 @@ private:
         }
     }
 
-    /*  Copies the frame into a new drawable of the window's layer and returns it to present, or
-        nil: no drawable, or the layer was resized since (the frame painted at the new size
+    /*  Copies the frame into a new drawable of the window's layer. Returns false if that isn't
+        possible: no drawable, or the layer was resized since (the frame painted at the new size
         follows).
         The window is one CAMetalLayer and every frame copies all of it, as toolkits drawing with
         Metal present (Visage, Qt, Slint, iPlug2, egui) and as CoreGraphicsMetalLayerRenderer does.
@@ -6212,12 +6221,10 @@ private:
         - A render pass drawing a quad instead of the blit, with framebufferOnly = YES (as Godot and
           SDL3 copy into drawables): the copy took 20-40% longer, WindowServer gained nothing.
     */
-    static id<CAMetalDrawable> encodePresentCopy (id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, CAMetalLayer* layer)
+    static bool encodePresentCopy (id<MTLCommandBuffer> commandBuffer, id<MTLTexture> source, id<CAMetalDrawable> drawable)
     {
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-
         if (drawable == nil || drawable.texture.width != source.width || drawable.texture.height != source.height)
-            return nil;
+            return false;
 
         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
         blit.label = @"JUCE window copy";
@@ -6227,7 +6234,180 @@ private:
                     toTexture: drawable.texture destinationSlice: 0 destinationLevel: 0
             destinationOrigin: MTLOriginMake (0, 0, 0)];
         [blit endEncoding];
-        return drawable;
+        return true;
+    }
+
+   #if JUCE_METAL_RENDERER_DIRTY_RECT
+    class DirtyRects;
+   #endif
+
+    /*  Shows the frames of a window, on a queue of its own.
+        nextDrawable waits for up to a second while the window server holds the window's drawables,
+        for example because the window is covered. That can't be done on the message thread, nor in
+        a handler of a command buffer: Metal calls the scheduled and completed handlers of a command
+        queue one at a time, so no frame of any window would complete meanwhile.
+        There's a single wait at a time, and it shows the newest frame when it ends.
+        Shared with the blocks on the queue, which can outlive the renderer.
+    */
+    class Presenter : public std::enable_shared_from_this<Presenter>
+    {
+    public:
+        struct PaintedFrame
+        {
+            ObjCObjectHandle<id<MTLTexture>> source;
+            ObjCObjectHandle<CAMetalLayer*> layer;
+            Rectangle<float> windowArea; // in points
+            uint64_t number = 0;
+        };
+
+        ~Presenter()
+        {
+            dispatch_release (presentQueue);
+        }
+
+        // Encode queue: a frame whose painting has been committed.
+        void show (PaintedFrame frame)
+        {
+            {
+                const std::scoped_lock sl (mutex);
+                newest = std::move (frame);
+
+                if (std::exchange (waiting, true))
+                    return;
+            }
+
+            auto self = shared_from_this();
+            dispatch_async (presentQueue, ^{ self->showNewest(); });
+        }
+
+        // Any thread: a frame that is still waiting for a drawable won't be shown.
+        void discard()
+        {
+            const std::scoped_lock sl (mutex);
+            newest.reset();
+        }
+
+        // Any thread.
+        bool isWaiting() const
+        {
+            const std::scoped_lock sl (mutex);
+            return waiting;
+        }
+
+        // Any thread. Without a drawable the window keeps showing an older frame until it next repaints.
+        void requestRepaint (Rectangle<float> windowArea) const
+        {
+            auto callback = repaint;
+            dispatch_async (dispatch_get_main_queue(), ^
+            {
+                if (*callback != nullptr)
+                    (*callback) (windowArea);
+            });
+        }
+
+        void markDirty ([[maybe_unused]] id<CAMetalDrawable> drawable,
+                        [[maybe_unused]] uint64_t frameNumber,
+                        [[maybe_unused]] CAMetalLayer* layer) const
+        {
+           #if JUCE_METAL_RENDERER_DIRTY_RECT
+            dirtyRects->beforePresent (drawable, frameNumber, layer);
+           #endif
+        }
+
+        ObjCObjectHandle<id<MTLCommandQueue>> commandQueue;
+        std::shared_ptr<std::function<void (Rectangle<float>)>> repaint;
+        std::shared_ptr<Statistics> statistics;
+
+       #if JUCE_METAL_RENDERER_DIRTY_RECT
+        std::shared_ptr<DirtyRects> dirtyRects;
+       #endif
+
+    private:
+        ObjCObjectHandle<CAMetalLayer*> getNewestLayer() const
+        {
+            const std::scoped_lock sl (mutex);
+            return newest.has_value() ? newest->layer : ObjCObjectHandle<CAMetalLayer*>();
+        }
+
+        // Ends the wait, unless the window has another layer since.
+        bool takeNewest (CAMetalLayer* layer, std::optional<PaintedFrame>& result)
+        {
+            const std::scoped_lock sl (mutex);
+
+            if (newest.has_value() && newest->layer.get() != layer)
+                return false;
+
+            result = std::exchange (newest, std::nullopt);
+            waiting = false;
+            return true;
+        }
+
+        void showNewest()
+        {
+            for (auto done = false; ! done;)
+            {
+                @autoreleasepool
+                {
+                    const auto layer = getNewestLayer();
+                    const auto waitStart = Time::getMillisecondCounterHiRes();
+                    id<CAMetalDrawable> drawable = [layer.get() nextDrawable];
+
+                    if (statistics != nullptr)
+                        statistics->drawableWaitMicros += (int64) ((Time::getMillisecondCounterHiRes() - waitStart) * 1000.0);
+
+                    std::optional<PaintedFrame> frame;
+                    done = takeNewest (layer.get(), frame);
+
+                    if (frame.has_value())
+                        present (*frame, drawable);
+                }
+            }
+        }
+
+        void present (const PaintedFrame& frame, id<CAMetalDrawable> drawable)
+        {
+            id<MTLCommandBuffer> commandBuffer = [commandQueue.get() commandBuffer];
+
+            if (! encodePresentCopy (commandBuffer, frame.source.get(), drawable))
+            {
+                if (statistics != nullptr)
+                    ++statistics->missedDrawables;
+
+                requestRepaint (frame.windowArea);
+                return;
+            }
+
+            if (auto stats = statistics)
+                [commandBuffer addCompletedHandler: ^(id<MTLCommandBuffer> completed)
+                {
+                    stats->presentMicros += (int64) ((completed.GPUEndTime - completed.GPUStartTime) * 1.0e6);
+                }];
+
+            markDirty (drawable, frame.number, frame.layer.get());
+            [commandBuffer presentDrawable: drawable];
+            [commandBuffer commit];
+        }
+
+        dispatch_queue_t presentQueue = dispatch_queue_create ("juce.MetalRenderer.present",
+                                                               dispatch_queue_attr_make_with_qos_class (DISPATCH_QUEUE_SERIAL,
+                                                                                                        QOS_CLASS_USER_INTERACTIVE, 0));
+        mutable std::mutex mutex;
+        std::optional<PaintedFrame> newest;
+        bool waiting = false; // from the first frame to show until showNewest takes one
+    };
+
+    std::shared_ptr<Presenter> createPresenter() const
+    {
+        auto result = std::make_shared<Presenter>();
+        result->commandQueue.reset ([shared->queue retain]);
+        result->repaint = missedPresentRepaint;
+        result->statistics = statistics;
+
+       #if JUCE_METAL_RENDERER_DIRTY_RECT
+        result->dirtyRects = dirtyRects;
+       #endif
+
+        return result;
     }
 
     void encodeAndPresent (Frame& frame, id<MTLTexture> destination, bool renderSync)
@@ -6258,88 +6438,41 @@ private:
             dispatch_semaphore_signal (semaphore);
         }];
 
-        id<MTLTexture> source = destination;
-        id<MTLCommandQueue> queue = shared->queue;
-        CAMetalLayer* layer = frame.layer; // the blocks below retain what they capture
-        const auto windowArea = Rectangle<int> ((int) source.width, (int) source.height).toFloat() / frame.scale;
-        auto repaint = missedPresentRepaint;
-
-       #if JUCE_METAL_RENDERER_DIRTY_RECT
-        auto dirty = dirtyRects;
-        const auto frameNumber = frame.number;
-        const auto markDirty = [dirty, frameNumber, layer] (id<CAMetalDrawable> drawable) { dirty->beforePresent (drawable, frameNumber, layer); };
-       #else
-        const auto markDirty = [] (id<CAMetalDrawable>) {};
-       #endif
-
-        // Without a drawable the window keeps showing an older frame until it next repaints.
-        const auto requestRepaint = [repaint, windowArea]
-        {
-            dispatch_async (dispatch_get_main_queue(), ^
-            {
-                if (*repaint != nullptr)
-                    (*repaint) (windowArea);
-            });
-        };
+        const auto windowArea = Rectangle<int> ((int) destination.width, (int) destination.height).toFloat() / frame.scale;
 
         if (renderSync)
         {
             // Live resize: the frame must be presented within the current CA transaction.
+            presenter->discard();
+
             @autoreleasepool
             {
-                id<CAMetalDrawable> drawable = encodePresentCopy (commandBuffer, source, layer);
+                id<CAMetalDrawable> drawable = [frame.layer nextDrawable];
+                const auto copied = encodePresentCopy (commandBuffer, destination, drawable);
                 [commandBuffer commit];
                 [commandBuffer waitUntilScheduled];
 
-                if (drawable != nil)
+                if (copied)
                 {
-                    markDirty (drawable);
+                    presenter->markDirty (drawable, frame.number, frame.layer);
                     [drawable present];
                 }
                 else
                 {
-                    requestRepaint();
+                    presenter->requestRepaint (windowArea);
                 }
             }
 
             return;
         }
 
-        // nextDrawable may block until the compositor gives one back: done on a Metal thread,
-        // once the paint has been scheduled (same approach as CoreGraphicsMetalLayerRenderer).
-        [commandBuffer addScheduledHandler: ^(id<MTLCommandBuffer>)
-        {
-            @autoreleasepool
-            {
-                id<MTLCommandBuffer> present = [queue commandBuffer];
-                const auto waitStart = Time::getMillisecondCounterHiRes();
-                id<CAMetalDrawable> drawable = encodePresentCopy (present, source, layer);
-
-                if (stats != nullptr)
-                    stats->drawableWaitMicros += (int64) ((Time::getMillisecondCounterHiRes() - waitStart) * 1000.0);
-
-                if (drawable == nil)
-                {
-                    if (stats != nullptr)
-                        ++stats->missedDrawables;
-
-                    requestRepaint();
-                    return;
-                }
-
-                if (stats != nullptr)
-                    [present addCompletedHandler: ^(id<MTLCommandBuffer> done)
-                    {
-                        stats->presentMicros += (int64) ((done.GPUEndTime - done.GPUStartTime) * 1.0e6);
-                    }];
-
-                markDirty (drawable);
-                [present presentDrawable: drawable];
-                [present commit];
-            }
-        }];
-
+        // Once committed, the frame can complete and be handed back to the message thread.
+        Presenter::PaintedFrame painted { ObjCObjectHandle<id<MTLTexture>> { [destination retain] },
+                                          ObjCObjectHandle<CAMetalLayer*> { [frame.layer retain] },
+                                          windowArea,
+                                          frame.number };
         [commandBuffer commit];
+        presenter->show (std::move (painted));
     }
 
     SharedResourcePointer<MetalRendering::SharedResources> shared;
@@ -6446,6 +6579,8 @@ private:
 
     std::shared_ptr<DirtyRects> dirtyRects = std::make_shared<DirtyRects>();
    #endif
+
+    std::shared_ptr<Presenter> presenter;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MetalLayerRenderer)
     JUCE_DECLARE_NON_MOVEABLE (MetalLayerRenderer)
