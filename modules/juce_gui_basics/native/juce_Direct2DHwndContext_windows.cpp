@@ -237,7 +237,7 @@ private:
     resizing
 
     This class builds a simple DirectComposition tree that ultimately contains
-    the swap chain
+    the swap chain, and optionally some other content behind the swap chain
 */
 class CompositionTree
 {
@@ -263,11 +263,19 @@ public:
 
         if (const auto hr = result.compositionDevice->CreateTargetForHwnd (hwnd, FALSE, result.compositionTarget.resetAndGetPointerAddress()); FAILED (hr))
             return {};
-        if (const auto hr = result.compositionDevice->CreateVisual (result.compositionVisual.resetAndGetPointerAddress()); FAILED (hr))
+        if (const auto hr = result.compositionDevice->CreateVisual (result.rootVisual.resetAndGetPointerAddress()); FAILED (hr))
             return {};
-        if (const auto hr = result.compositionTarget->SetRoot (result.compositionVisual); FAILED (hr))
+        if (const auto hr = result.compositionDevice->CreateVisual (result.swapChainVisual.resetAndGetPointerAddress()); FAILED (hr))
             return {};
-        if (const auto hr = result.compositionVisual->SetContent (swapChain); FAILED (hr))
+        if (const auto hr = result.compositionDevice->CreateVisual (result.underlayVisual.resetAndGetPointerAddress()); FAILED (hr))
+            return {};
+        if (const auto hr = result.compositionTarget->SetRoot (result.rootVisual); FAILED (hr))
+            return {};
+        if (const auto hr = result.rootVisual->AddVisual (result.swapChainVisual, TRUE, nullptr); FAILED (hr))
+            return {};
+        if (const auto hr = result.rootVisual->AddVisual (result.underlayVisual, FALSE, result.swapChainVisual); FAILED (hr))
+            return {};
+        if (const auto hr = result.swapChainVisual->SetContent (swapChain); FAILED (hr))
             return {};
         if (const auto hr = result.compositionDevice->Commit(); FAILED (hr))
             return {};
@@ -275,12 +283,26 @@ public:
         return result;
     }
 
+    HRESULT setUnderlay (IUnknown* content, Rectangle<int> bounds)
+    {
+        if (const auto hr = underlayVisual->SetContent (content); FAILED (hr))
+            return hr;
+        if (const auto hr = underlayVisual->SetOffsetX ((float) bounds.getX()); FAILED (hr))
+            return hr;
+        if (const auto hr = underlayVisual->SetOffsetY ((float) bounds.getY()); FAILED (hr))
+            return hr;
+        if (const auto hr = underlayVisual->SetClip (D2DUtilities::toRECT_F (bounds.withZeroOrigin().toFloat())); FAILED (hr))
+            return hr;
+
+        return compositionDevice->Commit();
+    }
+
 private:
     CompositionTree() = default;
 
     ComSmartPtr<IDCompositionDevice> compositionDevice;
     ComSmartPtr<IDCompositionTarget> compositionTarget;
-    ComSmartPtr<IDCompositionVisual> compositionVisual;
+    ComSmartPtr<IDCompositionVisual> rootVisual, swapChainVisual, underlayVisual;
 };
 
 //==============================================================================
@@ -291,6 +313,10 @@ private:
     SwapChain swap;
     ComSmartPtr<ID2D1DeviceContext1> deviceContext;
     std::optional<CompositionTree> compositionTree;
+
+    // Kept here so that it can be shown again after recreating the composition tree
+    ComSmartPtr<IUnknown> underlayContent;
+    Rectangle<int> underlayBounds;
 
     // Areas that must be repainted during the next paint call, between startFrame/endFrame
     RectangleList<int> deferredRepaintsCurrent, deferredRepaintsNext;
@@ -324,7 +350,15 @@ private:
         }
 
         if (! compositionTree.has_value())
+        {
             compositionTree = CompositionTree::create (adapter->dxgiDevice, hwnd, swap.getChain());
+
+            if (compositionTree.has_value() && underlayContent != nullptr)
+            {
+                const auto hr = compositionTree->setUnderlay (underlayContent, underlayBounds);
+                jassertquiet (SUCCEEDED (hr));
+            }
+        }
 
         if (! compositionTree.has_value())
             return false;
@@ -423,6 +457,16 @@ public:
         // This method is called when the component peer receives WM_SHOWWINDOW
         prepare();
         deferredRepaintsNext = getClientRect();
+    }
+
+    bool setNativeUnderlay (IUnknown* content, Rectangle<int> bounds)
+    {
+        underlayContent = { content, IncrementRef::yes };
+        underlayBounds = bounds;
+
+        // If there's no composition tree yet, then the underlay will be added when creating the tree
+        return ! compositionTree.has_value()
+               || SUCCEEDED (compositionTree->setUnderlay (underlayContent, underlayBounds));
     }
 
     Rectangle<int> getClientRect() const
@@ -611,6 +655,11 @@ void Direct2DHwndContext::addDeferredRepaint (Rectangle<int> deferredRepaint)
 Image Direct2DHwndContext::createSnapshot() const
 {
     return pimpl->createSnapshot();
+}
+
+bool Direct2DHwndContext::setNativeUnderlay (IUnknown* content, Rectangle<int> bounds)
+{
+    return pimpl->setNativeUnderlay (content, bounds);
 }
 
 void Direct2DHwndContext::clearTargetBuffer()

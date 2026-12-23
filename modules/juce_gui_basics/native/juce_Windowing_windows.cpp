@@ -1216,6 +1216,11 @@ struct RenderContext
 
     /*  Gets a snapshot of whatever the render context is currently showing. */
     virtual Image createSnapshot() = 0;
+
+    /*  Shows some native content behind everything drawn by the renderer, or removes it if the content is null.
+        Returns false if the renderer can't show the content.
+    */
+    virtual bool setNativeUnderlay (IUnknown* content, Rectangle<int>) { return content == nullptr; }
 };
 
 //==============================================================================
@@ -1293,6 +1298,9 @@ public:
     //==============================================================================
     auto getHWND() const { return hwnd; }
     void* getNativeHandle() const override    { return hwnd; }
+
+    ComSmartPtr<IUnknown> getUnderlayContent() const    { return underlayContent; }
+    Rectangle<int> getUnderlayBounds() const            { return underlayBounds; }
 
     void setVisible (bool shouldBeVisible) override
     {
@@ -2657,6 +2665,7 @@ private:
     StringArray getAvailableRenderingEngines() override;
     int getCurrentRenderingEngine() const override;
     void setCurrentRenderingEngine (int e) override;
+    bool setNativeUnderlay (void* content, Rectangle<int> physicalBounds) override;
 
     MouseInputSource::InputSourceType getInputSourceType()
     {
@@ -4976,6 +4985,10 @@ private:
     ScopedSuspendResumeNotificationRegistration suspendResumeRegistration;
     std::optional<TimedCallback> monitorUpdateTimer;
 
+    // Kept here so that it can be shown again after switching the rendering engine
+    ComSmartPtr<IUnknown> underlayContent;
+    Rectangle<int> underlayBounds;
+
     std::unique_ptr<RenderContext> renderContext;
     std::optional<LPARAM> captionMouseDown;
 
@@ -5324,6 +5337,7 @@ public:
         {
             direct2DContext.reset();
             direct2DContext = getContextForPeer (peer);
+            direct2DContext->setNativeUnderlay (peer.getUnderlayContent(), peer.getUnderlayBounds());
         }
 
         if (direct2DContext->supportsTransparency())
@@ -5354,6 +5368,11 @@ public:
         return direct2DContext->createSnapshot();
     }
 
+    bool setNativeUnderlay (IUnknown* content, Rectangle<int> bounds) override
+    {
+        return direct2DContext->setNativeUnderlay (content, bounds);
+    }
+
     void onVBlank() override
     {
         if (std::exchange (schedulePaintOnVblank, false))
@@ -5372,6 +5391,7 @@ private:
         virtual ~WrappedD2DHwndContextBase() = default;
         virtual void addDeferredRepaint (Rectangle<int> area) = 0;
         virtual Image createSnapshot() const = 0;
+        virtual bool setNativeUnderlay (IUnknown* content, Rectangle<int>) { return content == nullptr; }
         virtual void handleShowWindow() = 0;
         virtual LowLevelGraphicsContext* startFrame (float dpiScale) = 0;
         virtual void endFrame() = 0;
@@ -5408,6 +5428,11 @@ private:
         Image createSnapshot() const override
         {
             return ctx.createSnapshot();
+        }
+
+        bool setNativeUnderlay (IUnknown* content, Rectangle<int> bounds) override
+        {
+            return ctx.setNativeUnderlay (content, bounds);
         }
 
         void handleShowWindow() override
@@ -5785,8 +5810,17 @@ void HWNDComponentPeer::setCurrentRenderingEngine (int e)
         // can only be created once per window.
         renderContext.reset();
         renderContext = contextDescriptors[e].construct (*this);
+        renderContext->setNativeUnderlay (underlayContent, underlayBounds);
         component.repaint();
     }
+}
+
+bool HWNDComponentPeer::setNativeUnderlay (void* content, Rectangle<int> physicalBounds)
+{
+    underlayContent = { static_cast<IUnknown*> (content), IncrementRef::yes };
+    underlayBounds = physicalBounds;
+
+    return renderContext->setNativeUnderlay (underlayContent, underlayBounds);
 }
 
 StringArray HWNDComponentPeer::getAvailableRenderingEngines()

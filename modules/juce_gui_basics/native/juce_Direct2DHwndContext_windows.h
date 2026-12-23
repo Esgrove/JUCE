@@ -47,6 +47,9 @@ public:
 
     Image createSnapshot() const override;
 
+    /*  Shows the content behind everything drawn by this context. The bounds are in physical pixels. */
+    bool setNativeUnderlay (IUnknown* content, Rectangle<int> bounds);
+
 private:
     struct HwndPimpl;
     std::unique_ptr<HwndPimpl> pimpl;

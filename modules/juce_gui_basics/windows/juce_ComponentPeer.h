@@ -505,6 +505,31 @@ public:
     virtual int getCurrentRenderingEngine() const;
     virtual void setCurrentRenderingEngine (int index);
 
+    /** Shows native content behind everything that this peer draws, or removes it if content is nullptr.
+
+        The content is only visible where the peer's components leave its surface transparent. To make an
+        area transparent, regardless of what has been painted there before, select a transparent colour and
+        call LowLevelGraphicsContext::fillRect() with replaceExistingContents set to true.
+
+        This allows content that is rendered with a native graphics API, possibly on another thread, to be
+        combined with overlapping components, without repainting those components for every new frame.
+
+        The peer keeps a reference to the content, and continues to show it if the peer has to recreate its
+        own rendering resources. A peer can only show a single underlay, so setting a new one replaces the
+        previous one. This must be called on the message thread.
+
+        @param content          On Windows, a pointer to an IUnknown that is suitable for
+                                IDCompositionVisual::SetContent, such as a swap chain that was created with
+                                IDXGIFactory2::CreateSwapChainForComposition.
+        @param physicalBounds   The area to show the content in, in physical pixels relative to the top left
+                                of the peer's client area. The content isn't scaled, but it is clipped to
+                                this area.
+        @returns                true if the content was set or removed, or false if the content can't be
+                                shown, for example because it isn't supported on the current platform or by
+                                the current rendering engine.
+    */
+    virtual bool setNativeUnderlay (void* content, Rectangle<int> physicalBounds);
+
     //==============================================================================
     /** On desktop platforms this method will check all the mouse and key states and return
         a ModifierKeys object representing them.
