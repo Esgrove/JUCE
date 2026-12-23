@@ -702,6 +702,11 @@ fragment float4 fs (VOut in [[stage_in]], const device Inst* inst [[buffer(0)]],
                                          : halfPlaneCoverage (-dDevice, n);
     }
 
+    // The quad is a pixel larger than the shape on each side. Blend modes other than source-over would
+    // change the pixels in this margin, although the shape doesn't cover them.
+    if (shapeCoverage < 1.0 / 512.0)
+        discard_fragment();
+
     const float4 colour = I.params.w > 0.5 ? gradientColour (gradients, uint (I.params.w) - 1, dp, gradientStops, image, imageSampler)
                                            : I.colour;
     return toTarget (colour * (shapeCoverage * m));
