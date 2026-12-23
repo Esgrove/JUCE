@@ -330,6 +330,11 @@ public:
     {
         scopedObservers.clear();
 
+       #if JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS
+        // The view, and so its layers, may outlive the peer
+        [underlayLayer.get() removeFromSuperlayer];
+       #endif
+
         setOwner (view, nullptr);
 
         if ([view superview] != nil)
@@ -987,6 +992,34 @@ public:
        #endif
     }
 
+    bool setNativeUnderlay ([[maybe_unused]] void* content, [[maybe_unused]] Rectangle<int> physicalBounds) override
+    {
+       #if JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS
+        auto* newLayer = static_cast<CALayer*> (content);
+
+        if (newLayer != underlayLayer.get() || physicalBounds != underlayBounds)
+        {
+            const auto wasSurfaceOpaque = isSurfaceOpaque();
+
+            if (newLayer != underlayLayer.get())
+            {
+                [underlayLayer.get() removeFromSuperlayer];
+                underlayLayer.reset ([newLayer retain]);
+            }
+
+            underlayBounds = physicalBounds;
+            updateSublayers();
+
+            if (wasSurfaceOpaque != isSurfaceOpaque())
+                component.repaint();
+        }
+
+        return newLayer == nil || surfaceLayer != nullptr;
+       #else
+        return content == nullptr;
+       #endif
+    }
+
     void redirectMouseDown (NSEvent* ev)
     {
         if (! Process::isForegroundProcess())
@@ -1242,7 +1275,7 @@ public:
 
     void drawRectWithContext (CGContextRef cg, NSRect r)
     {
-        if (! component.isOpaque())
+        if (! isSurfaceOpaque())
             CGContextClearRect (cg, CGContextGetClipBoundingBox (cg));
 
         float displayScale = 1.0f;
@@ -2063,7 +2096,113 @@ public:
    #if JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS
     std::unique_ptr<CoreGraphicsMetalLayerRenderer> metalRenderer;
     NSUniquePtr<NSObject<CALayerDelegate>> layerDelegate;
+
+    /*  The view's backing layer is a plain container, so that a native underlay can be shown behind
+        the layer that JUCE draws into: a layer always draws below its own sublayers. AppKit resizes
+        the container and marks it as needing display, and displayLayer then updates its sublayers.
+    */
+    NSUniquePtr<CAMetalLayer> surfaceLayer;
+    NSUniquePtr<CALayer> underlayLayer;
+    Rectangle<int> underlayBounds;
+
+    CALayer* createContainerLayer()
+    {
+        auto* surface = [CAMetalLayer layer];
+
+        surface.device = MTLCreateSystemDefaultDevice();
+        surface.framebufferOnly = NO;
+
+       #if JUCE_METAL_RENDERER
+        // The GPU renderer blends in the same (gamma-encoded) space as CoreGraphics and
+        // blits its BGRA8Unorm target into the drawable, so the formats must match.
+        surface.pixelFormat = MTLPixelFormatBGRA8Unorm;
+
+        if (auto colourSpace = CGColorSpaceCreateWithName (kCGColorSpaceSRGB))
+        {
+            surface.colorspace = colourSpace;
+            CGColorSpaceRelease (colourSpace);
+        }
+       #else
+        surface.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+       #endif
+        surface.drawsAsynchronously = YES;
+
+        if (@available (macOS 10.13, *))
+            surface.allowsNextDrawableTimeout = NO;
+
+        // AppKit adds the layers of any subviews to the container too, and these have to stay in front
+        surface.zPosition = -1.0;
+
+        auto* container = [CALayer layer];
+        container.needsDisplayOnBoundsChange = YES;
+        container.delegate = layerDelegate.get();
+        [container addSublayer: surface];
+
+        surfaceLayer.reset ([surface retain]);
+        updateSublayers();
+
+        return container;
+    }
+
+    /*  Only the backing layer of a view follows the view's size and scale automatically. */
+    void updateSublayers()
+    {
+        auto* container = [surfaceLayer.get() superlayer];
+
+        if (container == nil)
+            return;
+
+        [CATransaction begin];
+        [CATransaction setDisableActions: YES];
+
+        const auto scale = (CGFloat) getBackingScale();
+        const auto bounds = container.bounds;
+
+        surfaceLayer.get().frame = bounds;
+        surfaceLayer.get().contentsScale = scale;
+        surfaceLayer.get().opaque = isSurfaceOpaque();
+
+        if (auto* underlay = underlayLayer.get())
+        {
+            const auto flipped = [container contentsAreFlipped];
+            const auto area = makeCGRect (underlayBounds.toDouble() / scale);
+
+            underlay.zPosition = -2.0;
+            underlay.masksToBounds = YES;
+            underlay.contentsGravity = flipped ? kCAGravityBottomLeft : kCAGravityTopLeft;
+            underlay.contentsScale = scale;
+            underlay.frame = flipped ? area
+                                     : CGRectMake (area.origin.x,
+                                                   bounds.size.height - CGRectGetMaxY (area),
+                                                   area.size.width,
+                                                   area.size.height);
+
+            if (underlay.superlayer != container)
+                [container addSublayer: underlay];
+        }
+
+        [CATransaction commit];
+    }
    #endif
+
+    float getBackingScale() const
+    {
+        if (auto* viewWindow = [view window])
+            return (float) viewWindow.backingScaleFactor;
+
+        return 1.0f;
+    }
+
+    /*  An underlay shows through the transparent parts of an opaque component. */
+    bool isSurfaceOpaque() const
+    {
+       #if JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS
+        if (underlayLayer != nullptr && surfaceLayer != nullptr)
+            return false;
+       #endif
+
+        return component.isOpaque();
+    }
 
    #if JUCE_METAL_RENDERER
     std::unique_ptr<MetalLayerRenderer> gpuRenderer;
@@ -2111,11 +2250,18 @@ public:
 
         // A layer-backed ancestor can keep the old layer alive; follow what the view really has so
         // drawRect and displayLayer stay consistent with it.
-        wantsMetalLayer = [[view layer] isKindOfClass: [CAMetalLayer class]];
+        wantsMetalLayer = surfaceLayer != nullptr && [surfaceLayer.get() superlayer] == [view layer];
         usingGpuRenderer = usingGpuRenderer && wantsMetalLayer;
 
         if (wantsMetalLayer)
+        {
             [view layer].delegate = layerDelegate.get();
+        }
+        else
+        {
+            [underlayLayer.get() removeFromSuperlayer];
+            surfaceLayer.reset();
+        }
 
         [view setNeedsDisplay: YES];
     }
@@ -2353,19 +2499,15 @@ private:
         [window setMaxFullScreenContentSize: NSMakeSize (100000, 100000)];
     }
 
-    void displayLayer ([[maybe_unused]] CALayer* layer) override
+    void displayLayer (CALayer*) override
     {
        #if JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS
-        if (! isUsingMetalLayer())
+        if (! isUsingMetalLayer() || surfaceLayer == nullptr)
             return;
 
-        const auto scale = [this]
-        {
-            if (auto* viewWindow = [view window])
-                return (float) viewWindow.backingScaleFactor;
+        updateSublayers();
 
-            return 1.0f;
-        }();
+        const auto scale = getBackingScale();
 
        #if JUCE_METAL_RENDERER
         if (usingGpuRenderer)
@@ -2386,18 +2528,18 @@ private:
             gpuFrameSinceVBlank = true;
 
             // Repaints requested while painting stay queued, with the rects that couldn't be drawn.
-            auto notDrawn = gpuRenderer->drawRectangleList (static_cast<CAMetalLayer*> (layer),
+            auto notDrawn = gpuRenderer->drawRectangleList (surfaceLayer.get(),
                                                             scale,
                                                             [this] (LowLevelGraphicsContext& context) { handlePaint (context); },
                                                             std::exchange (deferredRepaints, {}),
                                                             liveResize,
-                                                            component.isOpaque());
+                                                            isSurfaceOpaque());
             deferredRepaints.add (notDrawn);
             return;
         }
        #endif
 
-        deferredRepaints = metalRenderer->drawRectangleList (static_cast<CAMetalLayer*> (layer),
+        deferredRepaints = metalRenderer->drawRectangleList (surfaceLayer.get(),
                                                              scale,
                                                              [this] (auto&&... args) { drawRectWithContext (args...); },
                                                              std::move (deferredRepaints),
@@ -2646,35 +2788,7 @@ struct JuceNSViewClass final : public NSViewComponentPeerWrapper<ObjCClass<NSVie
             if (auto* owner = getOwner (self))
             {
                 if (owner->isUsingMetalLayer())
-                {
-                    auto* layer = [CAMetalLayer layer];
-
-                    layer.device = MTLCreateSystemDefaultDevice();
-                    layer.framebufferOnly = NO;
-
-                   #if JUCE_METAL_RENDERER
-                    // The GPU renderer blends in the same (gamma-encoded) space as CoreGraphics and
-                    // blits its BGRA8Unorm target into the drawable, so the formats must match.
-                    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-
-                    if (auto colourSpace = CGColorSpaceCreateWithName (kCGColorSpaceSRGB))
-                    {
-                        layer.colorspace = colourSpace;
-                        CGColorSpaceRelease (colourSpace);
-                    }
-                   #else
-                    layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
-                   #endif
-                    layer.opaque = getOwner (self)->getComponent().isOpaque();
-                    layer.needsDisplayOnBoundsChange = YES;
-                    layer.drawsAsynchronously = YES;
-                    layer.delegate = owner->layerDelegate.get();
-
-                    if (@available (macOS 10.13, *))
-                        layer.allowsNextDrawableTimeout = NO;
-
-                    return layer;
-                }
+                    return owner->createContainerLayer();
             }
 
             return sendSuperclassMessage<CALayer*> (self, @selector (makeBackingLayer));

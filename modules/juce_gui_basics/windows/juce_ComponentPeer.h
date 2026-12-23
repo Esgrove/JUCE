@@ -521,6 +521,10 @@ public:
         @param content          On Windows, a pointer to an IUnknown that is suitable for
                                 IDCompositionVisual::SetContent, such as a swap chain that was created with
                                 IDXGIFactory2::CreateSwapChainForComposition.
+                                On macOS, a pointer to a CALayer, such as a CAMetalLayer. The peer sets the
+                                geometry, contentsScale and contentsGravity of the layer. This needs a
+                                rendering engine that draws into a CAMetalLayer, which is enabled by
+                                JUCE_METAL_RENDERER or JUCE_COREGRAPHICS_RENDER_WITH_MULTIPLE_PAINT_CALLS.
         @param physicalBounds   The area to show the content in, in physical pixels relative to the top left
                                 of the peer's client area. The content isn't scaled, but it is clipped to
                                 this area.
