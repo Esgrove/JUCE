@@ -423,8 +423,8 @@ public:
 
         if (input->readInt() == chunkName ("FORM"))
         {
-            auto len = input->readIntBigEndian();
-            auto end = input->getPosition() + len;
+            const auto len = (uint32) input->readIntBigEndian();
+            const auto end = input->getPosition() + (int64) len;
             auto nextType = input->readInt();
 
             if (nextType == chunkName ("AIFF") || nextType == chunkName ("AIFC"))
@@ -440,7 +440,7 @@ public:
 
                     const auto numBytesAvailable = input->getNumBytesRemaining();
 
-                    if (numBytesAvailable >= 0 && length > numBytesAvailable)
+                    if (numBytesAvailable >= 0 && (int64) length > numBytesAvailable)
                     {
                         // Malformed chunk, its length is longer than the stream itself
                         break;
@@ -461,7 +461,7 @@ public:
                         hasGotType = true;
 
                         numChannels = (uint16) input->readShortBigEndian();
-                        lengthInSamples = input->readIntBigEndian();
+                        lengthInSamples = (uint32) input->readIntBigEndian();
                         bitsPerSample = (uint16) input->readShortBigEndian();
                         bytesPerFrame = (int) ((numChannels * bitsPerSample) >> 3);
 
@@ -512,9 +512,12 @@ public:
                     {
                         hasGotData = true;
 
-                        auto offset = input->readIntBigEndian();
+                        const auto offset = (uint32) input->readIntBigEndian();
                         dataChunkStart = input->getPosition() + 4 + offset;
-                        lengthInSamples = (bytesPerFrame > 0) ? jmin (lengthInSamples, ((int64) length) / (int64) bytesPerFrame) : 0;
+
+                        // The samples come after the offset, the block size, and the bytes that the offset skips
+                        const auto numDataBytes = jmax ((int64) 0, (int64) length - 8 - (int64) offset);
+                        lengthInSamples = (bytesPerFrame > 0) ? jmin (lengthInSamples, numDataBytes / bytesPerFrame) : 0;
                     }
                     else if (length <= maxMetadataChunkSize)
                     {
@@ -601,7 +604,14 @@ public:
                 }
 
                 if (! hasGotData)
+                {
+                    const auto totalLength = input->getTotalLength();
+
+                    if (totalLength >= 0 && totalLength < end)
+                        damage.statedLengthInSamples = lengthInSamples;
+
                     lengthInSamples = 0;
+                }
             }
         }
 
@@ -782,14 +792,16 @@ private:
         // to be able to seek back to write the header
         jassert (couldSeekOk);
 
-        auto headerLen = (int) (54 + (markChunk.isEmpty() ? 0 : markChunk.getSize() + 8)
-                                   + (comtChunk.isEmpty() ? 0 : comtChunk.getSize() + 8)
-                                   + (instChunk.isEmpty() ? 0 : instChunk.getSize() + 8));
-        auto audioBytes = (int) (lengthInSamples * ((bitsPerSample * numChannels) / 8));
+        const auto headerLen = (uint32) (54 + (markChunk.isEmpty() ? 0 : markChunk.getSize() + 8)
+                                            + (comtChunk.isEmpty() ? 0 : comtChunk.getSize() + 8)
+                                            + (instChunk.isEmpty() ? 0 : instChunk.getSize() + 8));
+
+        // The chunk sizes are unsigned, and the writer stops before they overflow
+        auto audioBytes = (uint32) (lengthInSamples * ((bitsPerSample * numChannels) / 8));
         audioBytes += (audioBytes & 1);
 
         output->writeInt (chunkName ("FORM"));
-        output->writeIntBigEndian (headerLen + audioBytes - 8);
+        output->writeIntBigEndian ((int) (headerLen + audioBytes - 8));
         output->writeInt (chunkName ("AIFF"));
         output->writeInt (chunkName ("COMM"));
         output->writeIntBigEndian (18);
@@ -862,11 +874,11 @@ private:
         }
 
         output->writeInt (chunkName ("SSND"));
-        output->writeIntBigEndian (audioBytes + 8);
+        output->writeIntBigEndian ((int) (audioBytes + 8));
         output->writeInt (0);
         output->writeInt (0);
 
-        jassert (output->getPosition() == headerLen);
+        jassert (output->getPosition() == (int64) headerLen);
     }
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AiffAudioFormatWriter)
