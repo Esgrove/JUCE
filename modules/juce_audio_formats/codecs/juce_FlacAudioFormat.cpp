@@ -264,12 +264,17 @@ public:
                 FLAC__stream_decoder_process_until_end_of_metadata (decoder);
                 lengthInSamples = tempLength;
             }
-            else if (lengthInSamples > 0 && ! decodeUpTo (lengthInSamples - 1))
+            else if (lengthInSamples > 0 && ! (decodeNextFrame() && decodeUpTo (lengthInSamples - 1)))
             {
                 // The file ends before the length that its header states
                 damage.statedLengthInSamples = lengthInSamples;
                 lengthInSamples = bufferedRange.getEnd();
             }
+
+            // Only count the damage that affects the samples that are read from here on
+            endOfKnownDamage = 0;
+            damage.numSilencedSections = 0;
+            damage.firstSilencedSample = -1;
         }
     }
 
@@ -431,7 +436,7 @@ public:
 
             bufferedRange = emptyRange (target);
 
-            if (FLAC__stream_decoder_seek_absolute (decoder, (FLAC__uint64) target))
+            if (FLAC__stream_decoder_seek_absolute (decoder, (FLAC__uint64) (target + firstSampleNumber)))
                 return true;
 
             // A failed seek leaves the decoder in a state that refuses all further calls
@@ -487,11 +492,17 @@ public:
         return true;
     }
 
-    void useSamples (const FLAC__int32* const buffer[], int64 startSample, int numChannelsInFrame, int numSamples)
+    void useSamples (const FLAC__int32* const buffer[], int64 sampleNumber, int numChannelsInFrame, int numSamples)
     {
+        // A file that was cut out of a longer one without encoding it again keeps the numbering of the original
+        if (firstSampleNumber < 0)
+            firstSampleNumber = sampleNumber;
+
+        const auto startSample = sampleNumber - firstSampleNumber;
+
         if (scanningForLength)
         {
-            lengthInSamples += numSamples;
+            lengthInSamples = startSample + numSamples;
         }
         else
         {
@@ -578,7 +589,7 @@ private:
     FLAC__StreamDecoder* decoder;
     AudioBuffer<float> reservoir;
     Range<int64> bufferedRange, silencedRange;
-    int64 endOfKnownDamage = 0;
+    int64 firstSampleNumber = -1, endOfKnownDamage = 0;
     bool ok = false, scanningForLength = false;
     int flacPictureMetadataIndex = 0;
 
