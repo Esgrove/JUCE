@@ -1647,6 +1647,8 @@ struct MP3Stream
     VBRTagData vbrTagData;
     BufferedInputStream stream;
     int numFrames = 0, currentFrameIndex = 0, encoderDelay = 0, encoderPadding = 0;
+    uint32 numBytes = 0;
+    bool hasEncoderDelay = false;
 
 private:
     bool headerParsed, sideParsed, dataParsed, needToSyncBitStream;
@@ -1814,6 +1816,8 @@ private:
         if (vbrTagData.read (xing))
         {
             numFrames = (int) vbrTagData.frames;
+            numBytes = vbrTagData.bytes;
+            hasEncoderDelay = vbrTagData.hasEncoderDelay;
             encoderDelay = vbrTagData.encoderDelay;
             encoderPadding = vbrTagData.encoderPadding;
             stream.setPosition (oldPos + frameOffset + jmax (vbrTagData.headersize, 1));
@@ -3199,12 +3203,7 @@ private:
     /*  Shortens the length if the file ends before the last frame that its VBR header counts. */
     void limitLengthToPresentFrames (int64 streamStartPos)
     {
-        constexpr uint32 hasNumBytes = 2;
-        const auto& tag = stream.vbrTagData;
-
-        if (stream.numFrames <= 0
-             || (tag.flags & hasNumBytes) == 0
-             || streamStartPos + (int64) tag.bytes <= stream.stream.getTotalLength())
+        if (stream.numFrames <= 0 || streamStartPos + (int64) stream.numBytes <= stream.stream.getTotalLength())
             return;
 
         // The frame with the VBR header has no audio
@@ -3218,7 +3217,7 @@ private:
         if (numPresent < lengthInSamples)
         {
             // Without the encoder delay, the header doesn't tell the exact length
-            if (tag.hasEncoderDelay)
+            if (stream.hasEncoderDelay)
                 damage.statedLengthInSamples = lengthInSamples;
 
             lengthInSamples = numPresent;
