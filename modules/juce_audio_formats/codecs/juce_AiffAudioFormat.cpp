@@ -1014,7 +1014,7 @@ private:
 };
 
 //==============================================================================
-AiffAudioFormat::AiffAudioFormat()  : AudioFormat (aiffFormatName, ".aiff .aif") {}
+AiffAudioFormat::AiffAudioFormat()  : AudioFormat (aiffFormatName, ".aiff .aif .aifc") {}
 AiffAudioFormat::~AiffAudioFormat() {}
 
 Array<int> AiffAudioFormat::getPossibleSampleRates()
