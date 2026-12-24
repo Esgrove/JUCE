@@ -1821,6 +1821,14 @@ private:
             encoderDelay = vbrTagData.encoderDelay;
             encoderPadding = vbrTagData.encoderPadding;
             stream.setPosition (oldPos + frameOffset + jmax (vbrTagData.headersize, 1));
+
+            // The frame with the header has no audio, so the seek positions start from the next one
+            if (currentFrameIndex == 1)
+            {
+                currentFrameIndex = 0;
+                frameStreamPositions.clearQuick();
+            }
+
             return true;
         }
 
@@ -3074,7 +3082,11 @@ public:
 
         if (currentPosition != startSampleInFile)
         {
-            if (! stream.seek ((int) (startSampleInFile / samplesPerFrame - 1)))
+            // The decoder needs the frames before the first sample. A frame can continue in the unused space of the
+            // previous frames, up to 511 bytes back, and its start is blended with the end of the one before it.
+            constexpr int numPrerollFrames = 10;
+
+            if (! stream.seek ((int) (startSampleInFile / samplesPerFrame) - numPrerollFrames))
             {
                 currentPosition = -1;
                 createEmptyDecodedData();
@@ -3167,6 +3179,15 @@ private:
 
                 decodedStart = 0;
                 decodedEnd = samplesDone;
+
+                // A frame that can't be decoded still takes up its time, for example the first one after a seek
+                if (result == 0 && samplesDone < samplesPerFrame)
+                {
+                    zeromem (decoded0 + samplesDone, (size_t) (samplesPerFrame - samplesDone) * sizeof (float));
+                    zeromem (decoded1 + samplesDone, (size_t) (samplesPerFrame - samplesDone) * sizeof (float));
+                    decodedEnd = samplesPerFrame;
+                }
+
                 return result == 0;
             }
         }
