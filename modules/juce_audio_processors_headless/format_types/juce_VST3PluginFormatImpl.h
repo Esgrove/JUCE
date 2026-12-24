@@ -194,6 +194,33 @@ static void fillDescriptionWith (PluginDescription& description, ObjectType& obj
         description.manufacturerName = toString (object.vendor).trim();
 }
 
+/*  Replacing the files inside a bundle doesn't change the modification time of the bundle's folder,
+    so this returns the newest time of the folder, its modules, and its moduleinfo.json.
+*/
+static Time getLastModificationTimeOfPlugin (const File& pluginFile)
+{
+    auto result = pluginFile.getLastModificationTime();
+
+    if (! pluginFile.isDirectory())
+        return result;
+
+    const auto contents = pluginFile.getChildFile ("Contents");
+
+    for (const auto* moduleInfo : { "Resources/moduleinfo.json", "moduleinfo.json" })
+        result = jmax (result, contents.getChildFile (moduleInfo).getLastModificationTime());
+
+    for (const auto& folder : RangedDirectoryIterator (contents, false, "*", File::findDirectories))
+    {
+        const auto name = folder.getFile().getFileName();
+
+        if (name == "MacOS" || name.endsWith ("-win") || name.endsWith ("-linux"))
+            for (const auto& module : RangedDirectoryIterator (folder.getFile(), false, "*", File::findFilesAndDirectories))
+                result = jmax (result, module.getModificationTime());
+    }
+
+    return result;
+}
+
 static std::vector<PluginDescription> createPluginDescriptions (const File& pluginFile, const ModuleInfo& info)
 {
     std::vector<PluginDescription> result;
@@ -219,7 +246,7 @@ static std::vector<PluginDescription> createPluginDescriptions (const File& plug
         PluginDescription description;
 
         description.fileOrIdentifier    = pluginFile.getFullPathName();
-        description.lastFileModTime     = pluginFile.getLastModificationTime();
+        description.lastFileModTime     = getLastModificationTimeOfPlugin (pluginFile);
         description.lastInfoUpdateTime  = Time::getCurrentTime();
         description.manufacturerName    = CharPointer_UTF8 (info.factoryInfo.vendor.c_str());
         description.name                = CharPointer_UTF8 (c.name.c_str());
@@ -261,7 +288,7 @@ static void createPluginDescription (PluginDescription& description,
                                      int numInputs, int numOutputs)
 {
     description.fileOrIdentifier    = pluginFile.getFullPathName();
-    description.lastFileModTime     = pluginFile.getLastModificationTime();
+    description.lastFileModTime     = getLastModificationTimeOfPlugin (pluginFile);
     description.lastInfoUpdateTime  = Time::getCurrentTime();
     description.manufacturerName    = company;
     description.name                = name;

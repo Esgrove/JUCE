@@ -127,7 +127,7 @@ String VST3PluginFormatHeadless::getNameOfPluginFromIdentifier (const String& fi
 
 bool VST3PluginFormatHeadless::pluginNeedsRescanning (const PluginDescription& description)
 {
-    return File (description.fileOrIdentifier).getLastModificationTime() != description.lastFileModTime;
+    return getLastModificationTimeOfPlugin (File (description.fileOrIdentifier)) != description.lastFileModTime;
 }
 
 bool VST3PluginFormatHeadless::doesPluginStillExist (const PluginDescription& description)
