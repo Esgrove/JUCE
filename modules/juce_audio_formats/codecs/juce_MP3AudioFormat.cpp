@@ -377,6 +377,9 @@ struct VBRTagData
     bool read (const uint8* data) noexcept
     {
         flags = 0;
+        frames = 0;
+        bytes = 0;
+        hasEncoderDelay = false;
         encoderDelay = 0;
         encoderPadding = 0;
 
@@ -451,6 +454,7 @@ struct VBRTagData
         // as two 12-bit values after its 21 bytes of encoder version and settings.
         if (isLameTag (data))
         {
+            hasEncoderDelay = true;
             encoderDelay   = (data[21] << 4) | (data[22] >> 4);
             encoderPadding = ((data[22] & 0x0f) << 8) | data[23];
         }
@@ -463,6 +467,7 @@ struct VBRTagData
     int sampleRate, vbrScale, headersize;
     int encoderDelay = 0, encoderPadding = 0;
     unsigned int flags, frames, bytes;
+    bool hasEncoderDelay = false;
 
 private:
     static bool isVbrTag (const uint8* d) noexcept
@@ -1605,6 +1610,37 @@ struct MP3Stream
         currentFrameIndex = frameIndex;
         reset();
         return true;
+    }
+
+    /** Counts the frames from the given position that are completely present, including the one with the VBR header.
+        Returns -1 if something other than a frame is in between.
+    */
+    int64 countCompleteFrames (int64 startPosition)
+    {
+        const auto originalPosition = stream.getPosition();
+        const auto totalLength = stream.getTotalLength();
+        int64 numCompleteFrames = 0;
+
+        for (auto position = startPosition; position + 4 <= totalLength; ++numCompleteFrames)
+        {
+            stream.setPosition (position);
+            const auto header = (uint32) stream.readIntBigEndian();
+            MP3Frame nextFrame;
+
+            if (! isValidHeader (header, frame.layer) || nextFrame.decodeHeader (header) == MP3Frame::ParseSuccessful::no)
+            {
+                numCompleteFrames = -1;
+                break;
+            }
+
+            position += nextFrame.frameSize + 4;
+
+            if (position > totalLength)
+                break;
+        }
+
+        stream.setPosition (originalPosition);
+        return numCompleteFrames;
     }
 
     MP3Frame frame;
@@ -3016,6 +3052,8 @@ public:
                 samplesToSkip = leading;
                 lengthInSamples -= leading + trailing;
             }
+
+            limitLengthToPresentFrames (streamPos);
         }
     }
 
@@ -3162,6 +3200,35 @@ private:
         }
 
         stream.stream.setPosition (originalPosition);
+    }
+
+    /*  Shortens the length if the file ends before the last frame that its VBR header counts. */
+    void limitLengthToPresentFrames (int64 streamStartPos)
+    {
+        constexpr uint32 hasNumBytes = 2;
+        const auto& tag = stream.vbrTagData;
+
+        if (stream.numFrames <= 0
+             || (tag.flags & hasNumBytes) == 0
+             || streamStartPos + (int64) tag.bytes <= stream.stream.getTotalLength())
+            return;
+
+        // The frame with the VBR header has no audio
+        const auto numAudioFrames = stream.countCompleteFrames (streamStartPos) - 1;
+
+        if (numAudioFrames < 0 || stream.numFrames <= numAudioFrames)
+            return;
+
+        const auto numPresent = jmax ((int64) 0, numAudioFrames * samplesPerFrame - samplesToSkip);
+
+        if (numPresent < lengthInSamples)
+        {
+            // Without the encoder delay, the header doesn't tell the exact length
+            if (tag.hasEncoderDelay)
+                damage.statedLengthInSamples = lengthInSamples;
+
+            lengthInSamples = numPresent;
+        }
     }
 
     int64 findLength (int64 streamStartPos)
