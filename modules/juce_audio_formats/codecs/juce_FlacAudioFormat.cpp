@@ -264,6 +264,12 @@ public:
                 FLAC__stream_decoder_process_until_end_of_metadata (decoder);
                 lengthInSamples = tempLength;
             }
+            else if (lengthInSamples > 0 && ! decodeUpTo (lengthInSamples - 1))
+            {
+                // The file ends before the length that its header states
+                damage.statedLengthInSamples = lengthInSamples;
+                lengthInSamples = bufferedRange.getEnd();
+            }
         }
     }
 
@@ -276,7 +282,7 @@ public:
     {
         sampleRate = info.sample_rate;
         bitsPerSample = info.bits_per_sample;
-        lengthInSamples = (unsigned int) info.total_samples;
+        lengthInSamples = (int64) info.total_samples;
         numChannels = info.channels;
 
         reservoir.setSize ((int) numChannels, 2 * (int) info.max_blocksize, false, false, true);
@@ -345,61 +351,143 @@ public:
         if (! ok)
             return false;
 
-        const auto getBufferedRange = [this] { return bufferedRange; };
+        auto rangeToRead = Range<int64>::withStartAndLength (startSampleInFile, numSamples);
+        const auto end = jmin (rangeToRead.getEnd(), lengthInSamples);
 
-        const auto readFromReservoir = [this, &destSamples, &numDestChannels, &startOffsetInDestBuffer, &startSampleInFile] (const Range<int64> rangeToRead)
+        while (rangeToRead.getStart() < end)
         {
-            const auto bufferIndices = rangeToRead - bufferedRange.getStart();
-            const auto writePos = (int64) startOffsetInDestBuffer + (rangeToRead.getStart() - startSampleInFile);
+            const auto position = rangeToRead.getStart();
+            const auto isBuffered = bufferedRange.contains (position);
 
-            for (int i = jmin (numDestChannels, reservoir.getNumChannels()); --i >= 0;)
+            if (! isBuffered && ! silencedRange.contains (position))
             {
-                if (destSamples[i] != nullptr)
-                {
-                    memcpy (destSamples[i] + writePos,
-                            reservoir.getReadPointer (i) + bufferIndices.getStart(),
-                            (size_t) bufferIndices.getLength() * sizeof (int));
-                }
-            }
-        };
+                if (! decodeUpTo (position))
+                    break;
 
-        const auto fillReservoir = [this] (const int64 requestedStart)
-        {
-            if (requestedStart >= lengthInSamples)
-            {
-                bufferedRange = emptyRange (requestedStart);
-                return;
+                continue;
             }
 
-            if (requestedStart < bufferedRange.getStart()
-                || jmax (bufferedRange.getEnd(), bufferedRange.getStart() + (int64) 511) < requestedStart)
+            const auto section = (isBuffered ? bufferedRange : silencedRange).getIntersectionWith ({ position, end });
+            const auto writePos = startOffsetInDestBuffer + (int) (position - startSampleInFile);
+            const auto numBytes = (size_t) section.getLength() * sizeof (int);
+
+            for (int i = 0; i < numDestChannels; ++i)
             {
-                // had some problems with flac crashing if the read pos is aligned more
-                // accurately than this. Probably fixed in newer versions of the library, though.
-                bufferedRange = emptyRange (requestedStart & ~511);
-                FLAC__stream_decoder_seek_absolute (decoder, (FLAC__uint64) bufferedRange.getStart());
-                return;
+                if (destSamples[i] == nullptr)
+                    continue;
+
+                if (isBuffered && i < reservoir.getNumChannels())
+                    memcpy (destSamples[i] + writePos, reservoir.getReadPointer (i, (int) (position - bufferedRange.getStart())), numBytes);
+                else
+                    zeromem (destSamples[i] + writePos, numBytes);
             }
 
-            bufferedRange = emptyRange (bufferedRange.getEnd());
-            FLAC__stream_decoder_process_single (decoder);
-        };
+            rangeToRead.setStart (section.getEnd());
+        }
 
-        const auto remainingSamples = Reservoir::doBufferedRead (Range<int64> { startSampleInFile, startSampleInFile + numSamples },
-                                                                 getBufferedRange,
-                                                                 readFromReservoir,
-                                                                 fillReservoir);
+        if (rangeToRead.isEmpty())
+            return true;
 
-        if (! remainingSamples.isEmpty())
-            for (int i = numDestChannels; --i >= 0;)
-                if (destSamples[i] != nullptr)
-                    zeromem (destSamples[i] + startOffsetInDestBuffer + (remainingSamples.getStart() - startSampleInFile),
-                             (size_t) remainingSamples.getLength() * sizeof (int));
+        for (int i = 0; i < numDestChannels; ++i)
+            if (destSamples[i] != nullptr)
+                zeromem (destSamples[i] + startOffsetInDestBuffer + (rangeToRead.getStart() - startSampleInFile),
+                         (size_t) rangeToRead.getLength() * sizeof (int));
+
+        // Reading beyond the end of the stream isn't an error
+        return lengthInSamples <= rangeToRead.getStart();
+    }
+
+    /*  Decodes the frame that holds the given sample into the reservoir, or finds that this sample is missing from
+        the stream, in which case it's in the silenced range afterwards.
+
+        Returns false if the stream ends before that, and then leaves an empty buffered range at the end of its audio.
+    */
+    bool decodeUpTo (int64 position)
+    {
+        // Decoding the next frames is faster than seeking a short distance ahead
+        constexpr int64 maxDistanceToSkip = 511;
+
+        if ((position < bufferedRange.getEnd() || bufferedRange.getEnd() + maxDistanceToSkip < position)
+             && ! seekToFrameBefore (position))
+            return false;
+
+        while (bufferedRange.getEnd() <= position)
+            if (! decodeNextFrame())
+                return false;
 
         return true;
     }
 
-    void useSamples (const FLAC__int32* const buffer[], int numChannelsInFrame, int numSamples)
+    /*  Moves the decoder to the frame that holds the given sample, or to an earlier one if that frame is damaged. */
+    bool seekToFrameBefore (int64 position)
+    {
+        silencedRange = {};
+
+        for (int64 distance = 0;; distance = jmax ((int64) 32768, distance * 2))
+        {
+            // had some problems with flac crashing if the read pos is aligned more
+            // accurately than this. Probably fixed in newer versions of the library, though.
+            const auto target = jmax ((int64) 0, position - distance) & ~511;
+
+            bufferedRange = emptyRange (target);
+
+            if (FLAC__stream_decoder_seek_absolute (decoder, (FLAC__uint64) target))
+                return true;
+
+            // A failed seek leaves the decoder in a state that refuses all further calls
+            FLAC__stream_decoder_flush (decoder);
+
+            if (target == 0)
+                break;
+        }
+
+        // Not even the first frame can be found by a seek, so look for the first one that can be decoded
+        const auto length = lengthInSamples;
+        FLAC__stream_decoder_reset (decoder);
+        resetFlacMetadataValues();
+        FLAC__stream_decoder_process_until_end_of_metadata (decoder);
+        lengthInSamples = length;
+        bufferedRange = {};
+
+        return decodeNextFrame();
+    }
+
+    /*  Decodes the frame after the buffered range.
+        If frames are missing in between, their samples become the silenced range.
+        Returns false at the end of the stream, and then leaves an empty range at the end of the last frame.
+    */
+    bool decodeNextFrame()
+    {
+        const auto expectedStart = bufferedRange.getEnd();
+        bufferedRange = emptyRange (expectedStart);
+        silencedRange = {};
+
+        // The library can write silent frames in place of the ones that it lost before it writes the frame that it has
+        // found, and there's a limit to how many it writes. Only the last frame that it writes stays in the reservoir,
+        // and the position of that one tells how much is missing.
+        if (! FLAC__stream_decoder_process_single (decoder) || bufferedRange.isEmpty())
+        {
+            bufferedRange = emptyRange (expectedStart);
+            return false;
+        }
+
+        if (expectedStart < bufferedRange.getStart())
+        {
+            silencedRange = { expectedStart, bufferedRange.getStart() };
+
+            if (endOfKnownDamage < silencedRange.getEnd())
+            {
+                endOfKnownDamage = silencedRange.getEnd();
+
+                if (++damage.numSilencedSections == 1)
+                    damage.firstSilencedSample = expectedStart;
+            }
+        }
+
+        return true;
+    }
+
+    void useSamples (const FLAC__int32* const buffer[], int64 startSample, int numChannelsInFrame, int numSamples)
     {
         if (scanningForLength)
         {
@@ -428,7 +516,7 @@ public:
                 }
             }
 
-            bufferedRange.setLength (numSamples);
+            bufferedRange = Range<int64>::withStartAndLength (startSample, numSamples);
         }
     }
 
@@ -441,7 +529,7 @@ public:
 
     static FLAC__StreamDecoderSeekStatus seekCallback_ (const FLAC__StreamDecoder*, FLAC__uint64 absolute_byte_offset, void* client_data)
     {
-        static_cast<const FlacReader*> (client_data)->input->setPosition ((int) absolute_byte_offset);
+        static_cast<const FlacReader*> (client_data)->input->setPosition ((int64) absolute_byte_offset);
         return FLAC__STREAM_DECODER_SEEK_STATUS_OK;
     }
 
@@ -467,7 +555,11 @@ public:
                                                           const FLAC__int32* const buffer[],
                                                           void* client_data)
     {
-        static_cast<FlacReader*> (client_data)->useSamples (buffer, (int) frame->header.channels, (int) frame->header.blocksize);
+        // The decoder converts the frame numbers of streams with a fixed block size to sample numbers
+        jassert (frame->header.number_type == FLAC__FRAME_NUMBER_TYPE_SAMPLE_NUMBER);
+
+        static_cast<FlacReader*> (client_data)->useSamples (buffer, (int64) frame->header.number.sample_number,
+                                                            (int) frame->header.channels, (int) frame->header.blocksize);
         return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
     }
 
@@ -485,7 +577,8 @@ public:
 private:
     FLAC__StreamDecoder* decoder;
     AudioBuffer<float> reservoir;
-    Range<int64> bufferedRange;
+    Range<int64> bufferedRange, silencedRange;
+    int64 endOfKnownDamage = 0;
     bool ok = false, scanningForLength = false;
     int flacPictureMetadataIndex = 0;
 
