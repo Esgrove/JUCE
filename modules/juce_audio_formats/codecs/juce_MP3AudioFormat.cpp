@@ -510,6 +510,17 @@ struct MP3Frame
         return frequencies[sampleRateIndex];
     }
 
+    /** Returns the number of samples that a frame holds for each channel.
+        MPEG-2 and MPEG-2.5 layer III frames have a single granule, and so half the samples of an MPEG-1 frame.
+    */
+    int getNumSamples() const noexcept
+    {
+        if (layer == 1)
+            return 384;
+
+        return layer == 3 && lsf != 0 ? 576 : 1152;
+    }
+
     enum class ParseSuccessful { no, yes };
 
     ParseSuccessful decodeHeader (const uint32 header)
@@ -2990,6 +3001,7 @@ public:
             usesFloatingPointData = true;
             sampleRate = stream.frame.getFrequency();
             numChannels = (unsigned int) stream.frame.numChannels;
+            samplesPerFrame = stream.frame.getNumSamples();
             lengthInSamples = findLength (streamPos);
 
             // Leave out the delay of the layer III synthesis, and the samples the encoder added before
@@ -3020,7 +3032,7 @@ public:
 
         if (currentPosition != startSampleInFile)
         {
-            if (! stream.seek ((int) (startSampleInFile / 1152 - 1)))
+            if (! stream.seek ((int) (startSampleInFile / samplesPerFrame - 1)))
             {
                 currentPosition = -1;
                 createEmptyDecodedData();
@@ -3028,7 +3040,7 @@ public:
             else
             {
                 decodedStart = decodedEnd = 0;
-                const int64 streamPos = stream.currentFrameIndex * 1152;
+                const int64 streamPos = (int64) stream.currentFrameIndex * samplesPerFrame;
                 int toSkip = (int) (startSampleInFile - streamPos);
                 jassert (toSkip >= 0);
 
@@ -3088,13 +3100,14 @@ private:
     enum { decodedDataSize = 1152 };
     float decoded0[decodedDataSize], decoded1[decodedDataSize];
     int decodedStart, decodedEnd;
+    int samplesPerFrame = decodedDataSize;
 
     void createEmptyDecodedData() noexcept
     {
         zeromem (decoded0, sizeof (decoded0));
         zeromem (decoded1, sizeof (decoded1));
         decodedStart = 0;
-        decodedEnd = decodedDataSize;
+        decodedEnd = samplesPerFrame;
     }
 
     bool readNextBlock()
@@ -3170,7 +3183,7 @@ private:
             }
         }
 
-        return numFrames * 1152;
+        return numFrames * samplesPerFrame;
     }
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MP3Reader)
