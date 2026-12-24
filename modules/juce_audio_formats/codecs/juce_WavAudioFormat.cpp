@@ -2024,7 +2024,7 @@ private:
 };
 
 //==============================================================================
-WavAudioFormat::WavAudioFormat()  : AudioFormat (wavFormatName, ".wav .bwf") {}
+WavAudioFormat::WavAudioFormat()  : AudioFormat (wavFormatName, ".wav .wave .bwf") {}
 WavAudioFormat::~WavAudioFormat() {}
 
 Array<int> WavAudioFormat::getPossibleSampleRates()
