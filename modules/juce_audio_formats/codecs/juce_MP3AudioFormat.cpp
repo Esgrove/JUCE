@@ -1647,6 +1647,7 @@ struct MP3Stream
     VBRTagData vbrTagData;
     BufferedInputStream stream;
     int numFrames = 0, currentFrameIndex = 0, encoderDelay = 0, encoderPadding = 0;
+    int64 vbrHeaderPosition = 0;
     uint32 numBytes = 0;
     bool hasEncoderDelay = false;
 
@@ -1817,6 +1818,7 @@ private:
         {
             numFrames = (int) vbrTagData.frames;
             numBytes = vbrTagData.bytes;
+            vbrHeaderPosition = oldPos + frameOffset;
             hasEncoderDelay = vbrTagData.hasEncoderDelay;
             encoderDelay = vbrTagData.encoderDelay;
             encoderPadding = vbrTagData.encoderPadding;
@@ -3065,7 +3067,7 @@ public:
                 lengthInSamples -= leading + trailing;
             }
 
-            limitLengthToPresentFrames (streamPos);
+            limitLengthToPresentFrames();
         }
     }
 
@@ -3222,13 +3224,14 @@ private:
     }
 
     /*  Shortens the length if the file ends before the last frame that its VBR header counts. */
-    void limitLengthToPresentFrames (int64 streamStartPos)
+    void limitLengthToPresentFrames()
     {
-        if (stream.numFrames <= 0 || streamStartPos + (int64) stream.numBytes <= stream.stream.getTotalLength())
+        if (stream.numFrames <= 0
+             || stream.vbrHeaderPosition + (int64) stream.numBytes <= stream.stream.getTotalLength())
             return;
 
         // The frame with the VBR header has no audio
-        const auto numAudioFrames = stream.countCompleteFrames (streamStartPos) - 1;
+        const auto numAudioFrames = stream.countCompleteFrames (stream.vbrHeaderPosition) - 1;
 
         if (numAudioFrames < 0 || stream.numFrames <= numAudioFrames)
             return;
