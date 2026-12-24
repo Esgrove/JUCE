@@ -3090,15 +3090,9 @@ public:
                         break;
                     }
 
-                    const int numReady = decodedEnd - decodedStart;
-
-                    if (numReady > toSkip)
-                    {
-                        decodedStart += toSkip;
-                        break;
-                    }
-
-                    toSkip -= numReady;
+                    const int numToSkip = jmin (decodedEnd - decodedStart, toSkip);
+                    decodedStart += numToSkip;
+                    toSkip -= numToSkip;
                 }
 
                 currentPosition = startSampleInFile;
