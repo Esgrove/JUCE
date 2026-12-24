@@ -1266,7 +1266,9 @@ public:
 
                 if (numBytesAvailable >= 0)
                 {
-                    if ((int64) length > numBytesAvailable)
+                    // The samples that are present are still usable if the end of the data chunk is missing. This is
+                    // also how programs write to a pipe, where they can't go back to fill in the real chunk sizes.
+                    if ((int64) length > numBytesAvailable && chunkType != chunkName ("data"))
                         return;
 
                     // We allow the byte padding at the end of the file to be missing as long as
@@ -1358,6 +1360,17 @@ public:
                     }
 
                     dataChunkStart = input->getPosition();
+
+                    if (0 <= numBytesAvailable && numBytesAvailable < dataLength)
+                    {
+                        const auto isLengthUnknown = ! isRF64 && length == 0xffffffff;
+
+                        if (bytesPerFrame > 0 && ! isLengthUnknown)
+                            damage.statedLengthInSamples = dataLength / bytesPerFrame;
+
+                        dataLength = numBytesAvailable;
+                    }
+
                     lengthInSamples = (bytesPerFrame > 0) ? (dataLength / bytesPerFrame) : 0;
                 }
                 else if (length <= maxMetadataChunkSize)

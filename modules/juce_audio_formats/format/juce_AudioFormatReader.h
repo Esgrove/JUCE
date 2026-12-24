@@ -236,7 +236,11 @@ public:
     /** The number of bits per sample, e.g. 16, 24, 32. */
     unsigned int bitsPerSample = 0;
 
-    /** The total number of samples in the audio stream. */
+    /** The total number of samples in the audio stream.
+
+        If a file holds less audio than it states, this is the length of the audio that is present.
+        @see Damage::statedLengthInSamples
+    */
     int64 lengthInSamples = 0;
 
     /** The total number of channels in the audio stream. */
@@ -252,6 +256,27 @@ public:
         they understand.
     */
     StringPairArray metadataValues;
+
+    /** Describes damage that a reader has worked around, so that callers can tell the user about it.
+
+        Not every format reports its damage here.
+    */
+    struct Damage
+    {
+        /** The length that the file states, if it ends before that, or 0. */
+        int64 statedLengthInSamples = 0;
+
+        /** The number of undecodable sections that have been replaced with silence of the same length.
+            Readers find these while they decode, so this can increase with every read.
+        */
+        int numSilencedSections = 0;
+
+        /** The position of the first section that has been replaced with silence, or -1 if there was none. */
+        int64 firstSilencedSample = -1;
+    };
+
+    /** The damage that this reader has found in the stream so far. */
+    Damage damage;
 
     /** The input stream, for use by subclasses. */
     InputStream* input;
