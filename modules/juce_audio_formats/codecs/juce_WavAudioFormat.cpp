@@ -1313,7 +1313,8 @@ public:
                         }
                         else
                         {
-                            input->skipNextBytes (4); // skip over size and bitsPerSample
+                            input->skipNextBytes (2); // skip over size
+                            dict["ValidBitsPerSample"] = String ((uint16) input->readShort());
                             auto channelMask = input->readInt();
                             dict["ChannelMask"] = String (channelMask);
                             channelLayout = getChannelLayoutFromMask (channelMask, numChannels);
