@@ -81,6 +81,40 @@ namespace WindowsFileHelpers
         return GetFileAttributes (path.toWideCharPointer());
     }
 
+    /*  GetFileAttributesEx describes a symbolic link itself, which has no size and times of its own.
+        This describes the target instead, like stat() does on the other platforms.
+    */
+    static bool getAttributesFollowingLinks (const String& path, WIN32_FILE_ATTRIBUTE_DATA& attributes) noexcept
+    {
+        if (! GetFileAttributesEx (path.toWideCharPointer(), GetFileExInfoStandard, &attributes))
+            return false;
+
+        if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+            return true;
+
+        auto h = CreateFile (path.toWideCharPointer(), FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+
+        if (h == INVALID_HANDLE_VALUE)
+            return true;
+
+        BY_HANDLE_FILE_INFORMATION info;
+
+        if (GetFileInformationByHandle (h, &info))
+        {
+            attributes.dwFileAttributes = info.dwFileAttributes;
+            attributes.ftCreationTime   = info.ftCreationTime;
+            attributes.ftLastAccessTime = info.ftLastAccessTime;
+            attributes.ftLastWriteTime  = info.ftLastWriteTime;
+            attributes.nFileSizeHigh    = info.nFileSizeHigh;
+            attributes.nFileSizeLow     = info.nFileSizeLow;
+        }
+
+        CloseHandle (h);
+        return true;
+    }
+
     static bool changeAtts (const String& path, DWORD bitsToSet, DWORD bitsToClear) noexcept
     {
         auto oldAtts = getAtts (path);
@@ -544,7 +578,7 @@ int64 File::getSize() const
 {
     WIN32_FILE_ATTRIBUTE_DATA attributes;
 
-    if (GetFileAttributesEx (fullPath.toWideCharPointer(), GetFileExInfoStandard, &attributes))
+    if (WindowsFileHelpers::getAttributesFollowingLinks (fullPath, attributes))
         return (((int64) attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
 
     return 0;
@@ -555,7 +589,7 @@ void File::getFileTimesInternal (int64& modificationTime, int64& accessTime, int
     using namespace WindowsFileHelpers;
     WIN32_FILE_ATTRIBUTE_DATA attributes;
 
-    if (GetFileAttributesEx (fullPath.toWideCharPointer(), GetFileExInfoStandard, &attributes))
+    if (getAttributesFollowingLinks (fullPath, attributes))
     {
         modificationTime = fileTimeToTime (&attributes.ftLastWriteTime);
         creationTime     = fileTimeToTime (&attributes.ftCreationTime);
