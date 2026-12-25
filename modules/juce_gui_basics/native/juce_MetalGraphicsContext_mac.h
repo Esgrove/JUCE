@@ -5929,8 +5929,8 @@ public:
             layer.presentsWithTransaction = renderSync;
 
         // Also after switching engines, which creates a new layer at the same size.
-        if (! CGSizeEqualToSize (layer.drawableSize, CGSizeMake (width, height)))
-            layer.drawableSize = CGSizeMake (width, height);
+        if (! CGSizeEqualToSize (layer.drawableSize, CGSizeMake ((CGFloat) width, (CGFloat) height)))
+            layer.drawableSize = CGSizeMake ((CGFloat) width, (CGFloat) height);
 
         if (retained == nil || retained.width != width || retained.height != height)
         {
